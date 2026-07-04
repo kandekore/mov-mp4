@@ -1,0 +1,30 @@
+---
+# cPanel Git™ Version Control deployment script.
+#
+# cPanel clones this repo to your "Repository Path" (e.g.
+# /home/USER/repositories/mov-mp4) and runs these tasks when you press
+# "Deploy HEAD Commit". The tasks run FROM the clone directory.
+#
+# This app keeps its code/config/storage OUTSIDE the web root on purpose:
+# public/index.php loads ../src/bootstrap.php and ../config.php via
+# dirname(__DIR__). So we copy:
+#   - the CONTENTS of public/  ->  public_html/   (the served web root)
+#   - src/, bin/, config.*     ->  the HOME dir   (one level above the web root)
+deployment:
+  tasks:
+    # ===== EDIT THIS ONE LINE: your cPanel home directory =====
+    - export DEPLOYPATH=/home/movmp4/
+
+    # 1) Web root: copy the *contents* of public/ into public_html/.
+    #    The trailing "/." copies hidden files too (e.g. .user.ini).
+    - /bin/cp -R public/. $DEPLOYPATH/public_html/
+
+    # 2) App code — MUST sit one level above the web root (dirname(__DIR__)).
+    - /bin/cp -R src              $DEPLOYPATH/
+    - /bin/cp -R bin              $DEPLOYPATH/
+    - /bin/cp    config.example.php $DEPLOYPATH/
+
+    # NOTE: config.php is intentionally git-ignored (it holds your secrets),
+    # so it is never deployed. Create it ONCE by hand at $DEPLOYPATH/config.php
+    # (copy config.example.php and edit). The storage/ folder is created
+    # automatically at $DEPLOYPATH/storage on first run.
