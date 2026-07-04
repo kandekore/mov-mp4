@@ -118,6 +118,21 @@ switch (true) {
         json_out(['job_id' => $result['job_id']]);
         // no break — json_out exits
 
+    // --- Chunked / resumable upload (web UI) -------------------------------
+    // CSRF for all three arrives via the X-CSRF-Token header (the chunk body is
+    // raw bytes, so there is no form field to carry it).
+    case $path === '/upload/init' && $method === 'POST':
+        require_web_csrf();
+        finish_or_error(upload_init($_POST, $cfg));
+
+    case $path === '/upload/chunk' && $method === 'POST':
+        require_web_csrf();
+        finish_or_error(upload_chunk($_GET, $cfg));
+
+    case $path === '/upload/finish' && $method === 'POST':
+        require_web_csrf();
+        finish_or_error(upload_finish($_GET, $cfg));
+
     case $path === '/status' && $method === 'GET':
         $job = (string) ($_GET['job'] ?? '');
         json_out(job_status_payload($job, false));
@@ -318,7 +333,37 @@ function create_job_from_upload(
         return ['error' => 'Invalid upload.', 'status' => 400];
     }
 
-    $originalName = (string) $file['name'];
+    return start_job_for_file(
+        $file['tmp_name'],
+        (string) $file['name'],
+        $size,
+        $removeAudio,
+        $cfg,
+        $maxOutputMb,
+        'move_uploaded_file'
+    );
+}
+
+/**
+ * Given a local source file that has already passed the pre-flight checks
+ * (exec/ffmpeg available, size within cap), validate its extension, create the
+ * job directory, move the file in, probe it, write meta.json, and launch the
+ * worker. Shared by the direct-upload and chunked-upload paths.
+ *
+ * @param callable $moveFn  fn(string $src, string $dst): bool — how to move the
+ *                          source into the job dir (move_uploaded_file for PHP
+ *                          uploads, rename for an assembled chunk file).
+ * @return array ['job_id'=>..,'job_token'=>..] or ['error'=>..,'status'=>..].
+ */
+function start_job_for_file(
+    string $srcPath,
+    string $originalName,
+    int $size,
+    bool $removeAudio,
+    array $cfg,
+    ?float $maxOutputMb,
+    callable $moveFn
+): array {
     $ext = strtolower(pathinfo($originalName, PATHINFO_EXTENSION));
     if ($ext === '' || !in_array($ext, $cfg['allowed_extensions'], true)) {
         return [
@@ -336,7 +381,7 @@ function create_job_from_upload(
 
     $inputName = 'input.' . $ext;
     $inputPath = $dir . '/' . $inputName;
-    if (!move_uploaded_file($file['tmp_name'], $inputPath)) {
+    if (!$moveFn($srcPath, $inputPath)) {
         rrmdir($dir);
         return ['error' => 'Could not store the upload.', 'status' => 500];
     }
@@ -375,6 +420,193 @@ function create_job_from_upload(
     launch_worker($jobId);
 
     return ['job_id' => $jobId, 'job_token' => $jobToken];
+}
+
+// ===========================================================================
+// Chunked / resumable upload handlers (web UI, behind the login gate)
+// ===========================================================================
+
+/** Reject the request unless a valid CSRF token was supplied in X-CSRF-Token. */
+function require_web_csrf(): void
+{
+    if (!csrf_valid(request_header('X-CSRF-Token'))) {
+        json_out(['error' => 'Invalid or expired session token. Reload the page.'], 419);
+    }
+}
+
+/** Emit a handler result: {job_id/up_id/offset...} on success, {error} otherwise. */
+function finish_or_error(array $result): never
+{
+    if (isset($result['error'])) {
+        $status = (int) ($result['status'] ?? 400);
+        unset($result['status']);
+        json_out($result, $status); // may include extra fields (e.g. offset on 409)
+    }
+    json_out($result);
+}
+
+/**
+ * POST /upload/init — start a chunked upload session.
+ * Body (form): name, size, remove_audio. Returns { up_id, offset:0 }.
+ */
+function upload_init(array $post, array $cfg): array
+{
+    [$execOk, $execMsg] = check_exec_enabled();
+    if (!$execOk) {
+        return ['error' => $execMsg, 'status' => 503];
+    }
+    [$ok, $msg] = check_ffmpeg();
+    if (!$ok) {
+        return ['error' => $msg, 'status' => 503];
+    }
+
+    $name = (string) ($post['name'] ?? '');
+    $size = (int) ($post['size'] ?? 0);
+    if ($name === '' || $size <= 0) {
+        return ['error' => 'Missing file information.', 'status' => 400];
+    }
+    $cap = (int) $cfg['max_upload_bytes'];
+    if ($size > $cap) {
+        return ['error' => 'File is too large. Maximum is ' . human_size($cap) . '.', 'status' => 413];
+    }
+    $ext = strtolower(pathinfo($name, PATHINFO_EXTENSION));
+    if ($ext === '' || !in_array($ext, $cfg['allowed_extensions'], true)) {
+        return [
+            'error'  => 'Unsupported file type. Allowed: ' . implode(', ', $cfg['allowed_extensions']) . '.',
+            'status' => 415,
+        ];
+    }
+
+    $upId = new_upload_id();
+    $dir  = upload_dir($upId);
+    if (!@mkdir($dir, 0770, true) && !is_dir($dir)) {
+        return ['error' => 'Could not create upload storage.', 'status' => 500];
+    }
+    file_put_contents($dir . '/data.part', '');
+    write_json($dir . '/meta.json', [
+        'name'         => $name,
+        'size'         => $size,
+        'remove_audio' => !empty($post['remove_audio']),
+        'created'      => time(),
+    ]);
+
+    return ['up_id' => $upId, 'offset' => 0];
+}
+
+/**
+ * POST /upload/chunk?up=<id>&offset=<n> — append one chunk (raw request body).
+ * Returns { offset } = the new confirmed byte count. On an offset mismatch the
+ * client is out of sync; returns 409 with the server's current offset so it can
+ * resume from there (this is what makes the upload resumable).
+ */
+function upload_chunk(array $q, array $cfg): array
+{
+    $upId   = (string) ($q['up'] ?? '');
+    $offset = (int) ($q['offset'] ?? -1);
+    if (!is_valid_job_id($upId) || !is_dir(upload_dir($upId))) {
+        return ['error' => 'Upload session not found (it may have expired).', 'status' => 404];
+    }
+    $dir  = upload_dir($upId);
+    $meta = read_json($dir . '/meta.json');
+    $part = $dir . '/data.part';
+
+    clearstatcache(true, $part);
+    $current = is_file($part) ? (int) filesize($part) : 0;
+    if ($offset !== $current) {
+        // Out of sync — tell the client where we actually are so it can resume.
+        return ['error' => 'offset_mismatch', 'offset' => $current, 'status' => 409];
+    }
+
+    $body = file_get_contents('php://input');
+    if ($body === false || $body === '') {
+        return ['error' => 'Empty chunk.', 'status' => 400];
+    }
+    $len      = strlen($body);
+    $declared = (int) ($meta['size'] ?? 0);
+    $cap      = (int) $cfg['max_upload_bytes'];
+    if ($current + $len > $declared || $current + $len > $cap) {
+        rrmdir($dir);
+        return ['error' => 'Upload exceeds the declared file size.', 'status' => 413];
+    }
+
+    $fh = @fopen($part, 'ab');
+    if ($fh === false) {
+        return ['error' => 'Could not write chunk to storage.', 'status' => 500];
+    }
+    flock($fh, LOCK_EX);
+    $written = fwrite($fh, $body);
+    fflush($fh);
+    flock($fh, LOCK_UN);
+    fclose($fh);
+    if ($written === false) {
+        return ['error' => 'Could not write chunk to storage.', 'status' => 500];
+    }
+    @touch($dir . '/meta.json'); // keep the session fresh for prune_uploads()
+
+    clearstatcache(true, $part);
+    return ['offset' => (int) filesize($part)];
+}
+
+/**
+ * POST /upload/finish?up=<id> — assemble the completed upload into a job.
+ * Verifies the received size matches what was declared, then reuses the normal
+ * job-launch path. Returns { job_id }.
+ */
+function upload_finish(array $q, array $cfg): array
+{
+    $upId = (string) ($q['up'] ?? '');
+    if (!is_valid_job_id($upId) || !is_dir(upload_dir($upId))) {
+        return ['error' => 'Upload session not found (it may have expired).', 'status' => 404];
+    }
+    [$execOk, $execMsg] = check_exec_enabled();
+    if (!$execOk) {
+        return ['error' => $execMsg, 'status' => 503];
+    }
+    [$ok, $msg] = check_ffmpeg();
+    if (!$ok) {
+        return ['error' => $msg, 'status' => 503];
+    }
+
+    $dir  = upload_dir($upId);
+    $meta = read_json($dir . '/meta.json');
+    $part = $dir . '/data.part';
+
+    clearstatcache(true, $part);
+    $size     = is_file($part) ? (int) filesize($part) : 0;
+    $declared = (int) ($meta['size'] ?? 0);
+    if ($size <= 0) {
+        rrmdir($dir);
+        return ['error' => 'The uploaded file is empty.', 'status' => 400];
+    }
+    if ($declared > 0 && $size !== $declared) {
+        rrmdir($dir);
+        return ['error' => 'Upload incomplete — please try again.', 'status' => 400];
+    }
+    if ($size > (int) $cfg['max_upload_bytes']) {
+        rrmdir($dir);
+        return ['error' => 'File is too large.', 'status' => 413];
+    }
+
+    $result = start_job_for_file(
+        $part,
+        (string) ($meta['name'] ?? 'video'),
+        $size,
+        !empty($meta['remove_audio']),
+        $cfg,
+        null,
+        static fn (string $src, string $dst): bool => @rename($src, $dst)
+    );
+
+    // start_job_for_file renamed data.part into the job dir on success; on
+    // failure it removed the job dir (taking the file with it). Either way the
+    // session dir only holds meta.json now — clean it up.
+    rrmdir($dir);
+
+    // Web UI only needs the job id (status/download are session-gated).
+    if (isset($result['error'])) {
+        return $result;
+    }
+    return ['job_id' => $result['job_id']];
 }
 
 /** Launch the background worker, detached so the request returns immediately. */
