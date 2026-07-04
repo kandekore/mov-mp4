@@ -39,6 +39,43 @@ function job_dir(string $jobId): string
     return storage_dir() . '/jobs/' . $jobId;
 }
 
+/** Root directory holding in-progress chunked uploads, created if missing. */
+function uploads_dir(): string
+{
+    $dir = storage_dir() . '/uploads';
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0770, true);
+    }
+    return $dir;
+}
+
+/** Directory holding a single in-progress upload's part file + meta. */
+function upload_dir(string $upId): string
+{
+    return uploads_dir() . '/' . $upId;
+}
+
+/** Generate a random 32-char hex upload-session id (validated by is_valid_job_id). */
+function new_upload_id(): string
+{
+    return bin2hex(random_bytes(16));
+}
+
+/**
+ * Delete abandoned chunked-upload sessions older than the given age (default 2h).
+ * Cheap enough to run opportunistically alongside cleanup_old_jobs().
+ */
+function prune_uploads(int $maxAgeSeconds = 7200): void
+{
+    $now = time();
+    foreach (glob(uploads_dir() . '/*', GLOB_ONLYDIR) ?: [] as $dir) {
+        $marker = is_file($dir . '/meta.json') ? $dir . '/meta.json' : $dir;
+        if ($now - filemtime($marker) > $maxAgeSeconds) {
+            rrmdir($dir);
+        }
+    }
+}
+
 /** Validate that a job id looks like our 32-hex-char ids (prevents path traversal). */
 function is_valid_job_id(string $id): bool
 {
@@ -310,9 +347,11 @@ function cleanup_old_jobs(): int
             $removed++;
         }
     }
-    // Also prune stale login rate-limit records and used-ticket nonces.
+    // Also prune stale login rate-limit records, used-ticket nonces, and any
+    // abandoned partial chunked uploads.
     prune_rate_limits();
     prune_nonces();
+    prune_uploads();
     return $removed;
 }
 
